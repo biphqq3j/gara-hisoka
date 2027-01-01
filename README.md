@@ -2,7 +2,9 @@
 
 「ひそか」という名前は、日本の近代郵便制度の礎を築いた[前島密（まえじま ひそか）](https://www.ndl.go.jp/portrait/datas/327/)に由来します。
 
-京セラ TORQUE X01（KYF33）の十字キーで使える、Signal® メッセージングサービス向けの非公式クライアントです。Android 5.1.1 上で、必要なときにアプリを開いて一対一のメッセージを送受信します。
+京セラ TORQUE X01（KYF33）の十字キーで使える、Signalメッセージングサービス向けの非公式クライアントです。Android 5.1.1 上で、必要なときにアプリを開いて一対一のメッセージを送受信します。
+
+（Signalは [Signal Technology Foundation](https://signalfoundation.org/ja/)の商標または登録商標です）
 
 > **Signal の公式アプリではありません。Signal の公式認証・公認・承認・推奨を受けていません。** Signal Technology Foundation および Signal Messenger, LLC とは提携していません。
 >
