@@ -1,0 +1,73 @@
+[package]
+name = "kyftext"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+repository = "https://github.com/biphqq3j/gara-hisoka"
+
+[lib]
+crate-type = ["cdylib","rlib"]
+
+[dependencies]
+presage = {path="../../third_party/presage/presage", features=["cdsi"]}
+presage-store-sqlite = {path="../../third_party/presage/presage-store-sqlite"}
+libsqlite3-sys = {version="0.36",features=["bundled-sqlcipher-custom-crypto"]}
+tokio = {version="1",features=["rt","time","macros","net","sync"]}
+futures = "0.3"
+jni = "0.21"
+anyhow = "1"
+quircs = "0.10"
+url = "2"
+base64 = "0.22"
+serde_json = "1"
+
+[profile.dev]
+debug = 0
+incremental = false
+[profile.dev.package.libcrux-ml-kem]
+opt-level = 3
+
+[patch.crates-io]
+libsqlite3-sys = {path="../../third_party/rusqlite/libsqlite3-sys"}
+
+[profile.dev.package."sqlcipher-crypto-provider"]
+opt-level = 3
+
+[profile.dev.package."pbkdf2"]
+opt-level = 3
+
+[profile.dev.package."sha2:0.10.9"]
+opt-level = 3
+
+[profile.dev.package."hmac:0.12.1"]
+opt-level = 3
+
+[profile.dev.package."digest:0.10.7"]
+opt-level = 3
+
+[profile.dev.package."aes:0.8.4"]
+opt-level = 3
+
+[profile.dev.package."cbc:0.1.2"]
+opt-level = 3
+
+[profile.dev.package."libsqlite3-sys"]
+opt-level = 3
+
+[profile.dev.package.quircs]
+opt-level = 3
+
+[patch."https://github.com/whisperfish/libsignal-service-rs"]
+libsignal-service = {path="../../third_party/service"}
+
+# ARMv7 photo transfers use the newer RustCrypto versions.
+[profile.dev.package."aes:0.9.4"]
+opt-level = 3
+[profile.dev.package."cbc:0.2.1"]
+opt-level = 3
+[profile.dev.package."sha2:0.11.1"]
+opt-level = 3
+[profile.dev.package."hmac:0.13.0"]
+opt-level = 3
+[profile.dev.package."digest:0.11.3"]
+opt-level = 3
