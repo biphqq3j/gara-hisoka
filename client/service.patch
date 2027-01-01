@@ -1,0 +1,678 @@
+SPDX-License-Identifier: AGPL-3.0-only
+libsignal-service-rs modified for Hisoka, 2026-12-28. See NOTICE and LICENSE.
+
+diff --git a/src/account_manager.rs b/src/account_manager.rs
+index dea9c32..f5d6a6d 100644
+--- a/src/account_manager.rs
++++ b/src/account_manager.rs
+@@ -606,28 +606,40 @@ impl AccountManager {
+         let about = profile_cipher.encrypt_about(about, csprng)?;
+         let about_emoji = about_emoji.unwrap_or_default();
+         let about_emoji = profile_cipher.encrypt_emoji(about_emoji, csprng)?;
+
+-        // If avatar -> upload
+-        if matches!(avatar, AvatarWrite::NewAvatar(_)) {
+-            // FIXME ProfileCipherOutputStream.java
+-            // It's just AES GCM, but a bit of work to decently implement it with a stream.
+-            unimplemented!("Setting avatar requires ProfileCipherStream")
+-        }
++        let mut encrypted;
++        let avatar = match avatar {
++            AvatarWrite::NewAvatar(input) => {
++                use std::io::Read;
++                let mut bytes = Vec::new();
++                input.take(512 * 1024 + 1).read_to_end(&mut bytes).map_err(ServiceError::from)?;
++                if bytes.is_empty() || bytes.len() > 512 * 1024 {
++                    return Err(ServiceError::AttachmentTooLarge.into());
++                }
++                encrypted = std::io::Cursor::new(profile_cipher.encrypt_avatar(bytes, csprng)?);
++                AvatarWrite::NewAvatar(&mut encrypted)
++            }
++            AvatarWrite::RetainAvatar => AvatarWrite::RetainAvatar,
++            AvatarWrite::NoAvatar => AvatarWrite::NoAvatar,
++        };
+
+         let profile_key = profile_cipher.into_inner();
+         let commitment = profile_key.get_commitment(aci);
+         let profile_key_version = profile_key.get_profile_key_version(aci);
+
++        // The server replaces the full versioned profile, including encrypted preferences.
++        let current = self.websocket.retrieve_profile_by_id(aci, Some(profile_key)).await?;
+         Ok(self
+             .websocket
+-            .write_profile::<C, S>(
++            .write_profile::<std::io::Cursor<Vec<u8>>, S>(
+                 &profile_key_version,
+                 &name,
+                 &about,
+                 &about_emoji,
+                 &commitment,
+                 avatar,
++                &current,
+             )
+             .await?)
+     }
+
+diff --git a/src/profile_cipher.rs b/src/profile_cipher.rs
+index bd4e0c4..ee100f3 100644
+--- a/src/profile_cipher.rs
++++ b/src/profile_cipher.rs
+@@ -110,8 +110,11 @@ impl ProfileCipher {
+         &self,
+         bytes: impl AsRef<[u8]>,
+     ) -> Result<Vec<u8>, ProfileCipherError> {
+         let bytes = bytes.as_ref();
++        if bytes.len() < 28 {
++            return Err(ProfileCipherError::EncryptionError);
++        }
+         let nonce: [u8; 12] = bytes[0..12]
+             .try_into()
+             .expect("fixed length nonce material");
+         let cipher = Aes256Gcm::new(&self.profile_key.get_bytes().into());
+@@ -139,19 +142,22 @@ impl ProfileCipher {
+     ) -> Result<Profile, ProfileCipherError> {
+         let name = encrypted_profile
+             .name
+             .as_ref()
++            .filter(|data| !data.is_empty())
+             .map(|data| self.decrypt_name(data))
+             .transpose()?
+             .flatten();
+         let about = encrypted_profile
+             .about
+             .as_ref()
++            .filter(|data| !data.is_empty())
+             .map(|data| self.decrypt_about(data))
+             .transpose()?;
+         let about_emoji = encrypted_profile
+             .about_emoji
+             .as_ref()
++            .filter(|data| !data.is_empty())
+             .map(|data| self.decrypt_emoji(data))
+             .transpose()?;
+
+         Ok(Profile {
+@@ -163,8 +169,17 @@ impl ProfileCipher {
+                 .unrestricted_unidentified_access,
+         })
+     }
+
++    pub fn encrypt_avatar<R: RngCore + CryptoRng>(
++        &self,
++        bytes: Vec<u8>,
++        csprng: &mut R,
++    ) -> Result<Vec<u8>, ProfileCipherError> {
++        let len = bytes.len();
++        self.pad_and_encrypt(bytes, &[len], csprng)
++    }
++
+     pub fn decrypt_avatar(
+         &self,
+         bytes: &[u8],
+     ) -> Result<Vec<u8>, ProfileCipherError> {
+diff --git a/src/push_service/cdn.rs b/src/push_service/cdn.rs
+index 72c4961..fef8e0e 100644
+--- a/src/push_service/cdn.rs
++++ b/src/push_service/cdn.rs
+@@ -1,17 +1,17 @@
+ use std::{
+     collections::HashMap,
+-    io::{self, Read, SeekFrom},
++    io::{self, Read},
+ };
+
+ use futures::TryStreamExt;
+ use reqwest::{
+-    header::{CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE},
++    header::{CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE},
+     multipart::Part,
+-    Method, StatusCode,
++    Method,
+ };
+ use serde::Deserialize;
+-use tracing::{debug, trace};
++use tracing::debug;
+ use url::Url;
+
+ use crate::{
+     configuration::Endpoint, prelude::AttachmentIdentifier,
+@@ -47,11 +47,14 @@ impl From<crate::proto::AvatarUploadAttributes>
+         }
+     }
+ }
+
+-#[derive(Debug)]
++#[derive(Debug, Deserialize)]
++#[serde(rename_all = "camelCase")]
+ pub struct AttachmentUploadForm {
++    #[serde(alias = "cdnNumber")]
+     pub cdn: u32,
++    #[serde(alias = "cdnKey")]
+     pub key: String,
+     pub headers: HashMap<String, String>,
+     pub signed_upload_location: Url,
+ }
+@@ -63,14 +66,8 @@ pub struct AttachmentDigest {
+     pub incremental_digest: Option<Vec<u8>>,
+     pub incremental_mac_chunk_size: u64,
+ }
+
+-#[derive(Debug)]
+-pub struct ResumeInfo {
+-    pub content_range: Option<String>,
+-    pub content_start: u64,
+-}
+-
+ pub struct AttachmentDownload<R> {
+     pub stream: R,
+     pub content_length: Option<u64>,
+ }
+@@ -144,8 +141,11 @@ impl PushService {
+     pub(crate) async fn get_attachment_resumable_upload_url(
+         &mut self,
+         attachment_upload_form: &AttachmentUploadForm,
+     ) -> Result<Url, ServiceError> {
++        if attachment_upload_form.signed_upload_location.scheme() != "https" {
++            return Err(ServiceError::InvalidFrame {reason:"upload scheme"});
++        }
+         let mut request = self.request(
+             Method::POST,
+             Endpoint::Absolute(
+                 attachment_upload_form.signed_upload_location.clone(),
+@@ -169,152 +169,63 @@ impl PushService {
+                 attachment_upload_form.cdn,
+             ));
+         };
+
+-        Ok(request
+-            .send()
+-            .await?
+-            .error_for_status()?
+-            .headers()
+-            .get("location")
+-            .ok_or(ServiceError::InvalidFrame {
+-                reason: "missing location header in HTTP response",
+-            })?
+-            .to_str()
+-            .map_err(|_| ServiceError::InvalidFrame {
+-                reason: "invalid location header bytes in HTTP response",
+-            })?
+-            .parse()?)
+-    }
+-
+-    #[tracing::instrument(skip(self))]
+-    async fn get_attachment_resume_info_cdn2(
+-        &mut self,
+-        resumable_url: &Url,
+-        content_length: u64,
+-    ) -> Result<ResumeInfo, ServiceError> {
+-        let response = self
+-            .request(
+-                Method::PUT,
+-                Endpoint::cdn_url(2, resumable_url),
+-                HttpAuthOverride::Unidentified,
+-            )?
+-            .header(CONTENT_RANGE, format!("bytes */{content_length}"))
+-            .send()
+-            .await?
+-            .error_for_status()?;
+-
+-        let status = response.status();
+-
+-        if status.is_success() {
+-            Ok(ResumeInfo {
+-                content_range: None,
+-                content_start: content_length,
+-            })
+-        } else if status == StatusCode::PERMANENT_REDIRECT {
+-            let offset =
+-                match response.headers().get(RANGE) {
+-                    Some(range) => range
+-                        .to_str()
+-                        .map_err(|_| ServiceError::InvalidFrame {
+-                            reason: "invalid format for Range HTTP header",
+-                        })?
+-                        .split('-')
+-                        .nth(1)
+-                        .ok_or(ServiceError::InvalidFrame {
+-                            reason:
+-                                "invalid value format for Range HTTP header",
+-                        })?
+-                        .parse::<u64>()
+-                        .map_err(|_| ServiceError::InvalidFrame {
+-                            reason:
+-                                "invalid number format for Range HTTP header",
+-                        })?
+-                        + 1,
+-                    None => 0,
+-                };
+-
+-            Ok(ResumeInfo {
+-                content_range: Some(format!(
+-                    "bytes {}-{}/{}",
+-                    offset,
+-                    content_length - 1,
+-                    content_length
+-                )),
+-                content_start: offset,
+-            })
+-        } else {
+-            Err(ServiceError::InvalidFrame {
+-                reason: "failed to get resumable upload data from CDN2",
+-            })
+-        }
+-    }
+-
+-    #[tracing::instrument(skip(self))]
+-    async fn get_attachment_resume_info_cdn3(
+-        &mut self,
+-        resumable_url: &Url,
+-        headers: &HashMap<String, String>,
+-    ) -> Result<ResumeInfo, ServiceError> {
+-        let mut request = self
+-            .request(
+-                Method::HEAD,
+-                Endpoint::cdn_url(3, resumable_url),
+-                HttpAuthOverride::Unidentified,
+-            )?
+-            .header("Tus-Resumable", "1.0.0");
+-
+-        for (key, value) in headers {
+-            request = request.header(key, value);
+-        }
+-
+         let response = request.send().await?.error_for_status()?;
+-
+-        let upload_offset = response
+-            .headers()
+-            .get("upload-offset")
+-            .ok_or(ServiceError::InvalidFrame {
+-                reason: "no Upload-Offset header in response",
+-            })?
+-            .to_str()
+-            .map_err(|_| ServiceError::InvalidFrame {
+-                reason: "invalid upload-offset header bytes in HTTP response",
+-            })?
+-            .parse()
+-            .map_err(|_| ServiceError::InvalidFrame {
+-                reason: "invalid integer value for Upload-Offset header",
+-            })?;
+-
+-        Ok(ResumeInfo {
+-            content_range: None,
+-            content_start: upload_offset,
+-        })
++        let location = response.headers().get("location")
++            .and_then(|v| v.to_str().ok())
++            .filter(|v| !v.is_empty())
++            .ok_or(ServiceError::InvalidFrame { reason: "missing upload location" })?;
++        let url = attachment_upload_form.signed_upload_location.join(location)?;
++        if url.scheme() != "https" {
++            return Err(ServiceError::InvalidFrame { reason: "upload location scheme" });
++        }
++        Ok(url)
+     }
+
+-    /// Upload attachment
+-    ///
+-    /// Returns attachment ID and the attachment digest
+-    #[tracing::instrument(skip(self, headers, content))]
++    /// A freshly allocated session always starts at offset zero.
+     pub(crate) async fn upload_attachment_v4(
+         &mut self,
+         cdn_id: u32,
+         resumable_url: &Url,
+-        content_length: u64,
+         headers: HashMap<String, String>,
+-        content: impl std::io::Read + std::io::Seek + Send,
++        body: Vec<u8>,
+     ) -> Result<AttachmentDigest, ServiceError> {
++        use sha2::{Digest, Sha256};
++        let total = body.len();
++        let digest = Sha256::digest(&body).to_vec();
++        let method = match cdn_id {
++            2 => Method::PUT,
++            3 => Method::PATCH,
++            _ => return Err(ServiceError::UnknownCdnVersion(cdn_id)),
++        };
++        let mut request = self.request(
++            method,
++            Endpoint::cdn_url(cdn_id, resumable_url),
++            HttpAuthOverride::Unidentified,
++        )?;
+         if cdn_id == 2 {
+-            self.upload_to_cdn2(resumable_url, content_length, content)
+-                .await
++            request = request
++                .header(CONTENT_TYPE, "application/octet-stream")
++                .header(CONTENT_RANGE, format!("bytes 0-{}/{total}", total - 1));
+         } else {
+-            self.upload_to_cdn3(
+-                resumable_url,
+-                &headers,
+-                content_length,
+-                content,
+-            )
+-            .await
++            for (key, value) in headers {
++                request = request.header(key, value);
++            }
++            request = request.header("Tus-Resumable", "1.0.0")
++                .header("Upload-Offset", "0")
++                .header("Upload-Length", total)
++                .header(CONTENT_TYPE, "application/offset+octet-stream");
++        }
++        let response = request.body(body).send().await?.error_for_status()?;
++        if !response.status().is_success() ||
++            (cdn_id == 3 && response.headers().get("Upload-Offset")
++                .and_then(|v|v.to_str().ok()).and_then(|v|v.parse::<usize>().ok()) != Some(total)) {
++            return Err(ServiceError::InvalidFrame { reason: "incomplete upload" });
+         }
++        Ok(AttachmentDigest {
++            digest, incremental_digest: None, incremental_mac_chunk_size: 0,
++        })
+     }
+
+     #[tracing::instrument(skip(self, upload_attributes, reader))]
+     pub async fn upload_to_cdn0(
+@@ -362,106 +273,5 @@ impl PushService {
+
+         Ok(())
+     }
+
+-    #[tracing::instrument(skip(self, content))]
+-    async fn upload_to_cdn2(
+-        &mut self,
+-        resumable_url: &Url,
+-        content_length: u64,
+-        mut content: impl std::io::Read + std::io::Seek + Send,
+-    ) -> Result<AttachmentDigest, ServiceError> {
+-        let resume_info = self
+-            .get_attachment_resume_info_cdn2(resumable_url, content_length)
+-            .await?;
+-
+-        let mut digester =
+-            crate::digeststream::DigestingReader::new(&mut content);
+-
+-        let mut buf = Vec::new();
+-        digester.read_to_end(&mut buf)?;
+-
+-        trace!("digested content");
+-
+-        let mut request = self.request(
+-            Method::PUT,
+-            Endpoint::cdn_url(2, resumable_url),
+-            HttpAuthOverride::Unidentified,
+-        )?;
+-
+-        if let Some(content_range) = resume_info.content_range {
+-            request = request.header(CONTENT_RANGE, content_range);
+-        }
+-
+-        request.body(buf).send().await?.error_for_status()?;
+-
+-        Ok(AttachmentDigest {
+-            digest: digester.finalize(),
+-            incremental_digest: None,
+-            incremental_mac_chunk_size: 0,
+-        })
+-    }
+-
+-    #[tracing::instrument(skip(self, content))]
+-    async fn upload_to_cdn3(
+-        &mut self,
+-        resumable_url: &Url,
+-        headers: &HashMap<String, String>,
+-        content_length: u64,
+-        mut content: impl std::io::Read + std::io::Seek + Send,
+-    ) -> Result<AttachmentDigest, ServiceError> {
+-        let resume_info = self
+-            .get_attachment_resume_info_cdn3(resumable_url, headers)
+-            .await?;
+-
+-        trace!(?resume_info, "got resume info");
+-
+-        if resume_info.content_start == content_length {
+-            let mut digester =
+-                crate::digeststream::DigestingReader::new(&mut content);
+-            let mut buf = Vec::new();
+-            digester.read_to_end(&mut buf)?;
+-            return Ok(AttachmentDigest {
+-                digest: digester.finalize(),
+-                incremental_digest: None,
+-                incremental_mac_chunk_size: 0,
+-            });
+-        }
+-
+-        let mut digester =
+-            crate::digeststream::DigestingReader::new(&mut content);
+-        digester.seek(SeekFrom::Start(resume_info.content_start))?;
+-
+-        let mut buf = Vec::new();
+-        digester.read_to_end(&mut buf)?;
+-
+-        trace!("digested content");
+-
+-        let mut request = self.request(
+-            Method::PATCH,
+-            Endpoint::cdn(3, resumable_url.path()),
+-            HttpAuthOverride::Unidentified,
+-        )?;
+-
+-        for (key, value) in headers {
+-            request = request.header(key, value);
+-        }
+-
+-        request
+-            .header("Tus-Resumable", "1.0.0")
+-            .header("Upload-Offset", resume_info.content_start)
+-            .header("Upload-Length", buf.len())
+-            .header(CONTENT_TYPE, "application/offset+octet-stream")
+-            .body(buf)
+-            .send()
+-            .await?
+-            .error_for_status()?;
+-
+-        trace!("attachment uploaded");
+-
+-        Ok(AttachmentDigest {
+-            digest: digester.finalize(),
+-            incremental_digest: None,
+-            incremental_mac_chunk_size: 0,
+-        })
+-    }
+ }
+diff --git a/src/sender.rs b/src/sender.rs
+index 11e590d..e1e8293 100644
+--- a/src/sender.rs
++++ b/src/sender.rs
+@@ -101,12 +101,19 @@ pub struct MessageSender<S> {
+     local_pni: Pni,
+     aci_identity: IdentityKeyPair,
+     pni_identity: Option<IdentityKeyPair>,
+     device_id: DeviceId,
++    pub on_recipient_accepted: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+ }
+
+ #[derive(thiserror::Error, Debug)]
+ pub enum AttachmentUploadError {
++    #[error("attachment form")]
++    Form(ServiceError),
++    #[error("attachment session")]
++    Session(ServiceError),
++    #[error("attachment transfer")]
++    Transfer(ServiceError),
+     #[error("{0}")]
+     ServiceError(#[from] ServiceError),
+
+     #[error("Could not read attachment contents")]
+@@ -180,8 +187,9 @@ where
+         pni_identity: Option<IdentityKeyPair>,
+         device_id: DeviceId,
+     ) -> Self {
+         MessageSender {
++            on_recipient_accepted: None,
+             service,
+             identified_ws,
+             unidentified_ws,
+             cipher,
+@@ -244,25 +252,24 @@ where
+         let attachment_upload_form = self
+             .identified_ws
+             .get_attachment_upload_form(contents.len() as u64)
+             .instrument(tracing::trace_span!("requesting upload attributes"))
+-            .await?;
++            .await.map_err(AttachmentUploadError::Form)?;
+
+         let resumable_upload_url = self
+             .service
+             .get_attachment_resumable_upload_url(&attachment_upload_form)
+-            .await?;
++            .await.map_err(AttachmentUploadError::Session)?;
+
+         let attachment_digest = self
+             .service
+             .upload_attachment_v4(
+                 attachment_upload_form.cdn,
+                 &resumable_upload_url,
+-                contents.len() as u64,
+                 attachment_upload_form.headers,
+-                &mut std::io::Cursor::new(&contents),
++                contents,
+             )
+-            .await?;
++            .await.map_err(AttachmentUploadError::Transfer)?;
+
+         Ok(AttachmentPointer {
+             content_type: Some(spec.content_type),
+             key: Some(key.to_vec()),
+@@ -414,8 +421,13 @@ where
+                 online,
+             )
+             .await;
+
++        if result.is_ok() {
++            if let Some(notify) = &self.on_recipient_accepted {
++                notify();
++            }
++        }
+         let needs_sync = match &result {
+             Ok(SentMessage { needs_sync, .. }) => *needs_sync,
+             _ => false,
+         };
+diff --git a/src/websocket/attachments.rs b/src/websocket/attachments.rs
+index 9629cdc..978263f 100644
+--- a/src/websocket/attachments.rs
++++ b/src/websocket/attachments.rs
+@@ -12,9 +12,16 @@ impl SignalWebSocket<Identified> {
+     pub(crate) async fn get_attachment_upload_form(
+         &mut self,
+         upload_length: u64,
+     ) -> Result<AttachmentUploadForm, ServiceError> {
++        use crate::push_service::response::SignalServiceResponse;
+         use get_upload_form_response::Outcome;
++        // Prefer the existing authenticated connection on the handset.
++        let path = format!("/v4/attachments/form/upload?uploadLength={upload_length}");
++        let response = self.http_request(reqwest::Method::GET, path)?.send().await?;
++        if !matches!(response.status_code().map(|s| s.as_u16()), Some(404 | 405 | 410)) {
++            return response.service_error_for_status().await?.json().await;
++        }
+         let response = AttachmentsClient::new(self.grpc.authenticated()?)
+             .get_upload_form(GetUploadFormRequest { upload_length })
+             .await?
+             .into_inner();
+diff --git a/src/websocket/profile.rs b/src/websocket/profile.rs
+index 1a48913..1691fc0 100644
+--- a/src/websocket/profile.rs
++++ b/src/websocket/profile.rs
+@@ -55,11 +55,12 @@ pub struct SignalServiceProfile {
+     pub about: Option<Vec<u8>>,
+     #[serde(default, with = "serde_optional_base64")]
+     pub about_emoji: Option<Vec<u8>>,
+
+-    // TODO: not sure whether this is via optional_base64
+-    // #[serde(default, with = "serde_optional_base64")]
+-    // pub payment_address: Option<Vec<u8>>,
++    #[serde(default, with = "serde_optional_base64")]
++    pub payment_address: Option<Vec<u8>>,
++    #[serde(default, with = "serde_optional_base64")]
++    pub phone_number_sharing: Option<Vec<u8>>,
+     pub avatar: Option<String>,
+     pub unidentified_access: Option<String>,
+
+     #[serde(default)]
+@@ -84,8 +85,12 @@ struct SignalServiceProfileWrite<'s> {
+     #[serde(with = "serde_base64")]
+     about_emoji: &'s [u8],
+     avatar: bool,
+     same_avatar: bool,
++    #[serde(with = "serde_optional_base64", skip_serializing_if = "Option::is_none")]
++    payment_address: Option<&'s [u8]>,
++    #[serde(with = "serde_optional_base64", skip_serializing_if = "Option::is_none")]
++    phone_number_sharing: Option<&'s [u8]>,
+     #[serde(with = "serde_base64")]
+     commitment: &'s [u8],
+ }
+
+@@ -190,8 +195,9 @@ impl SignalWebSocket<websocket::Identified> {
+         about: &[u8],
+         emoji: &[u8],
+         commitment: &ProfileKeyCommitment,
+         avatar: AvatarWrite<&mut C>,
++        current: &SignalServiceProfile,
+     ) -> Result<Option<String>, ServiceError>
+     where
+         C: std::io::Read + Send + 's,
+         S: AsRef<str>,
+@@ -209,41 +215,21 @@ impl SignalWebSocket<websocket::Identified> {
+             about_emoji: emoji,
+             avatar: !matches!(avatar, AvatarWrite::NoAvatar),
+             same_avatar: matches!(avatar, AvatarWrite::RetainAvatar),
+             commitment: &commitment,
++            payment_address: current.payment_address.as_deref(),
++            phone_number_sharing: current.phone_number_sharing.as_deref(),
+         };
+
+-        // XXX this should  be a struct; cfr ProfileAvatarUploadAttributes
+-        let upload_url: Result<String, _> = self
+-            .http_request(Method::PUT, "/v1/profile")?
+-            .send_json(&command)
+-            .await?
+-            .service_error_for_status()
+-            .await?
+-            .json()
+-            .await;
+-
+-        match (upload_url, avatar) {
+-            (_url, AvatarWrite::NewAvatar(_avatar)) => {
+-                // FIXME
+-                unreachable!("Uploading avatar unimplemented");
+-            },
+-            // FIXME cleanup when #54883 is stable and MSRV:
+-            // or-patterns syntax is experimental
+-            // see issue #54883 <https://github.com/rust-lang/rust/issues/54883> for more information
+-            (Err(_), AvatarWrite::RetainAvatar)
+-            | (Err(_), AvatarWrite::NoAvatar) => {
+-                // OWS sends an empty string when there's no attachment
+-                Ok(None)
+-            },
+-            (Ok(_resp), AvatarWrite::RetainAvatar)
+-            | (Ok(_resp), AvatarWrite::NoAvatar) => {
+-                tracing::warn!(
+-                    "No avatar supplied but got avatar upload URL. Ignoring"
+-                );
+-                Ok(None)
+-            },
++        let response = self.http_request(Method::PUT, "/v1/profile")?
++            .send_json(&command).await?.service_error_for_status().await?;
++        if let AvatarWrite::NewAvatar(reader) = avatar {
++            let form: crate::push_service::AttachmentV2UploadAttributes =
++                response.json().await?;
++            self.unidentified_push_service
++                .upload_to_cdn0("", form, "file".into(), reader).await?;
+         }
++        Ok(None)
+     }
+ }
+
+ impl SignalWebSocket<websocket::Unidentified> {

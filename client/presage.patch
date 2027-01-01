@@ -1,0 +1,508 @@
+SPDX-License-Identifier: AGPL-3.0-only
+Presage and presage-store-sqlite modified for Hisoka, 2026-12-28. See NOTICE and LICENSE.
+
+diff --git a/presage-store-sqlite/src/lib.rs b/presage-store-sqlite/src/lib.rs
+index 9112590..a101dc6 100644
+--- a/presage-store-sqlite/src/lib.rs
++++ b/presage-store-sqlite/src/lib.rs
+@@ -32,6 +32,45 @@ pub struct SqliteStore {
+ }
+
+ impl SqliteStore {
++    pub async fn hisoka_image(&self, tag: &str) -> Result<Option<Vec<u8>>, SqliteStoreError> {
++        Ok(sqlx::query_scalar("SELECT value FROM kv WHERE key=? AND length(value) <= 8388608")
++            .bind(format!("hisoka.image.{tag}")).fetch_optional(&self.db).await?)
++    }
++
++    pub async fn cache_hisoka_image(&self, tag: &str, data: &[u8]) -> Result<(), SqliteStoreError> {
++        if data.is_empty() || data.len() > 8 * 1024 * 1024 {
++            return Err(SqliteStoreError::InvalidFormat);
++        }
++        let mut tx = self.begin_write().await?;
++        sqlx::query("INSERT OR REPLACE INTO kv(key,value) VALUES (?, ?)")
++            .bind(format!("hisoka.image.{tag}")).bind(data).execute(&mut *tx).await?;
++        // Retain the newest 32 MiB at most, without deleting any message pointers.
++        sqlx::query("DELETE FROM kv WHERE rowid IN (
++            SELECT id FROM (
++                SELECT rowid AS id, sum(length(value)) OVER (ORDER BY rowid DESC) AS used
++                FROM kv WHERE key GLOB 'hisoka.image.*'
++            ) WHERE used > 33554432
++        )").execute(&mut *tx).await?;
++        tx.commit().await?;
++        Ok(())
++    }
++
++    pub async fn hisoka_directory(&self) -> Result<Option<Vec<u8>>, SqliteStoreError> {
++        Ok(sqlx::query_scalar("SELECT value FROM kv WHERE key='hisoka_directory'")
++            .fetch_optional(&self.db).await?)
++    }
++
++    pub async fn replace_hisoka_directory(&self, data: &[u8]) -> Result<(), SqliteStoreError> {
++        sqlx::query("INSERT OR REPLACE INTO kv(key,value) VALUES ('hisoka_directory', ?)")
++            .bind(data).execute(&self.db).await?;
++        Ok(())
++    }
++
++    pub async fn hisoka_sent(&self, sender: &str) -> Result<Vec<(String, i64)>, SqliteStoreError> {
++        Ok(sqlx::query_as("SELECT destination_service_id, ts FROM thread_messages WHERE sender_service_id=? ORDER BY ts DESC LIMIT 50")
++            .bind(sender).fetch_all(&self.db).await?)
++    }
++
+     /// Begins a transaction that writes, taking the write lock at once. A deferred transaction
+     /// that reads before it writes fails with `SQLITE_BUSY`, which no busy timeout waits out,
+     /// when another connection to the database writes in between.
+diff --git a/presage/src/manager/confirmation.rs b/presage/src/manager/confirmation.rs
+index c7aaeab..15380ad 100644
+--- a/presage/src/manager/confirmation.rs
++++ b/presage/src/manager/confirmation.rs
+@@ -28,7 +28,46 @@ pub struct Confirmation {
+     pub(crate) unidentified_websocket: SignalWebSocket<Unidentified>,
+ }
+
++/// In-memory state between two foreground operations. No transport is retained.
++pub struct PendingSms {
++    server: SignalServers,
++    phone: PhoneNumber,
++    password: String,
++    session: String,
++}
++
++impl PendingSms {
++    pub async fn resume<S: Store>(&self, store: S) -> Result<Manager<S, Confirmation>, Error<S::Error>> {
++        if store.load_registration_data().await?.is_some() {
++            return Err(Error::AlreadyRegisteredError);
++        }
++        let mut service = libsignal_service::push_service::PushService::new(
++            self.server, None, crate::USER_AGENT,
++        );
++        let socket = service.ws("/v1/websocket/", "/v1/keepalive", &[], None).await?;
++        Ok(Manager {
++            store,
++            state: Confirmation {
++                signal_servers: self.server,
++                phone_number: self.phone.clone(),
++                password: self.password.clone(),
++                session_id: self.session.clone(),
++                unidentified_websocket: socket,
++            },
++        })
++    }
++}
++
+ impl<S: Store> Manager<S, Confirmation> {
++    pub fn pause_for_sms(self) -> PendingSms {
++        PendingSms {
++            server: self.state.signal_servers,
++            phone: self.state.phone_number,
++            password: self.state.password,
++            session: self.state.session_id,
++        }
++    }
++
+     /// Confirm a newly registered account using the code you
+     /// received by SMS or phone call.
+     ///
+diff --git a/presage/src/manager/mod.rs b/presage/src/manager/mod.rs
+index cad4d4b..a353a4d 100644
+--- a/presage/src/manager/mod.rs
++++ b/presage/src/manager/mod.rs
+@@ -8,7 +8,7 @@ mod settings;
+
+ use std::fmt;
+
+-pub use self::confirmation::Confirmation;
++pub use self::confirmation::{Confirmation, PendingSms};
+ pub use self::linking::Linking;
+ pub use self::registered::{
+     Registered, RegistrationData, RegistrationType, LONG_TEXT_CONTENT_TYPE,
+diff --git a/presage/src/manager/registered.rs b/presage/src/manager/registered.rs
+index 26c4cc8..72a37fd 100644
+--- a/presage/src/manager/registered.rs
++++ b/presage/src/manager/registered.rs
+@@ -109,6 +109,29 @@ impl fmt::Debug for Registered {
+ }
+
+ impl Registered {
++    pub fn image_cache_id(pointer: &AttachmentPointer) -> [u8; 32] {
++        sha2::Sha256::new().chain_update(pointer.digest()).chain_update(pointer.key())
++            .chain_update(pointer.size().to_be_bytes()).finalize().into()
++    }
++
++    pub fn supported_message(data: &DataMessage) -> bool {
++        let supported = if data.attachments.is_empty() {
++            data.body.as_ref().is_some_and(|s| !s.trim().is_empty())
++        } else {
++            data.attachments.len() <= 32 && data.attachments.iter()
++                .any(|a| a.content_type().to_ascii_lowercase().starts_with("image/"))
++        };
++        supported &&
++        data.group_v2.is_none() && data.expire_timer.unwrap_or_default() == 0 &&
++        data.flags.unwrap_or_default() == 0 && !data.is_view_once.unwrap_or(false) &&
++        data.story_context.is_none() &&
++        data.reaction.is_none() && data.delete.is_none() && data.payment.is_none() &&
++        data.sticker.is_none() && data.contact.is_empty() && data.gift_badge.is_none() &&
++        data.poll_create.is_none() && data.poll_vote.is_none() && data.poll_terminate.is_none() &&
++        data.pin_message.is_none() && data.unpin_message.is_none() && data.admin_delete.is_none() &&
++        data.group_call_update.is_none()
++    }
++
+     pub(crate) fn with_data(data: RegistrationData) -> Self {
+         Self {
+             identified_push_service: Default::default(),
+@@ -498,6 +521,26 @@ impl<S: Store> Manager<S, Registered> {
+         Ok(profile)
+     }
+
++    pub async fn own_profile_fresh(&mut self) -> Result<Profile, Error<S::Error>> {
++        self.fetch_profile(self.state.data.service_ids.aci(), self.state.data.profile_key).await
++    }
++
++    pub async fn set_own_profile(
++        &mut self,
++        name: libsignal_service::profile_name::ProfileName<String>,
++        about: Option<String>,
++        emoji: Option<String>,
++        image: libsignal_service::push_service::AvatarWrite<&mut std::io::Cursor<Vec<u8>>>,
++    ) -> Result<Profile, Error<S::Error>> {
++        let mut account = AccountManager::new(
++            self.identified_push_service(), self.identified_websocket(false).await?,
++            Some(self.state.data.profile_key),
++        );
++        account.upload_versioned_profile(self.state.data.service_ids.aci(),
++            name, about, emoji, image, &mut rand::rng()).await?;
++        self.own_profile_fresh().await
++    }
++
+     /// Updates the user's profile information.
+     pub async fn update_profile(
+         &mut self,
+@@ -614,11 +657,12 @@ impl<S: Store> Manager<S, Registered> {
+
+         let mut websocket = self.unidentified_websocket().await?;
+
+-        let mut avatar_stream = websocket.retrieve_profile_avatar(path).await?;
+-        // 10MB is what Signal Android allocates
+-        let mut contents = Vec::with_capacity(10 * 1024 * 1024);
+-        let len = avatar_stream.read_to_end(&mut contents).await?;
+-        contents.truncate(len);
++        let avatar_stream = websocket.retrieve_profile_avatar(path).await?;
++        let mut contents = Vec::new();
++        let len = avatar_stream.take(2 * 1024 * 1024 + 1).read_to_end(&mut contents).await?;
++        if !(28..=2097152).contains(&len) {
++            return Err(Error::UnexpectedAttachmentChecksum);
++        }
+
+         let cipher = ProfileCipher::new(profile_key);
+
+@@ -662,6 +706,19 @@ impl<S: Store> Manager<S, Registered> {
+         .await
+     }
+
++    /// Complete maintenance before the client drops its foreground runtime.
++    pub async fn finish_primary_receive(&self) -> Result<(), Error<S::Error>> {
++        if self.registration_type() != RegistrationType::Primary {
++            return Err(Error::NotPrimaryDevice);
++        }
++        let mut account_manager = AccountManager::new(
++            self.identified_push_service(),
++            self.identified_websocket(false).await?,
++            None,
++        );
++        register_pre_keys(&self.store, &mut account_manager).await
++    }
++
+     /// Starts receiving and storing messages.
+     ///
+     /// As a client, it is heavily recommended to process incoming messages and wait for the `Received::QueueEmpty` messages
+@@ -690,6 +747,9 @@ impl<S: Store> Manager<S, Registered> {
+         // This is necessary because in this context, we can't do the classic tokio::spawn with a
+         // oneshot::channel() or CancellationToken because of !Send constraints in the Store.
+         let refresh_registration_task = async move {
++            if registration_data_inner.device_name.is_none() {
++                return future::pending::<()>().await;
++            }
+             if let Err(error) =
+                 set_account_attributes(&mut account_manager, &store_inner, &registration_data_inner)
+                     .await
+@@ -746,7 +806,7 @@ impl<S: Store> Manager<S, Registered> {
+                                 }
+                             };
+                             match envelope {
+-                                Ok(Some(mut content)) => {
++                                Ok(Some(content)) => {
+                                     match is_blocked(&state.manager.store, &content).await {
+                                         Ok(true) => {
+                                             debug!(sender = %content.metadata.sender.service_id_string(), "dropping message from blocked contact or group");
+@@ -771,6 +831,15 @@ impl<S: Store> Manager<S, Registered> {
+                                         ));
+                                     }
+
++                                    // Only our own devices may request account synchronization.
++                                    // Finish the response before releasing the foreground runtime.
++                                    if matches!(&content.body, ContentBody::SynchronizeMessage(_))
++                                        && (content.metadata.was_plaintext ||
++                                            content.metadata.sender != ServiceId::Aci(state.manager.state.data.service_ids.aci())) {
++                                        ack.ack();
++                                        continue;
++                                    }
++
+                                     if let ContentBody::SynchronizeMessage(SyncMessage {
+                                         content: Some(SyncContent::Request(request)),
+                                         ..
+@@ -795,7 +864,7 @@ impl<S: Store> Manager<S, Registered> {
+                                                     state.message_sender.clone();
+                                                 let aci =
+                                                     state.manager.state.data.service_ids.aci();
+-                                                tokio::task::spawn_local(async move {
++                                                Box::pin(async move {
+                                                     let result = message_sender
+                                                     .send_contact_details(
+                                                         &ServiceId::Aci(aci),
+@@ -819,7 +888,7 @@ impl<S: Store> Manager<S, Registered> {
+                                                     if let Err(error) = result {
+                                                         warn!(%error, "Error sending contact details to other devices");
+                                                     }
+-                                                });
++                                                }).await;
+                                             }
+                                             RequestType::Keys => {
+                                                 let mut message_sender =
+@@ -835,7 +904,7 @@ impl<S: Store> Manager<S, Registered> {
+                                                         None
+                                                     }
+                                                 };
+-                                                tokio::task::spawn_local(async move {
++                                                Box::pin(async move {
+                                                     let result = message_sender.send_sync_message(SyncMessage {
+                                                         content: Some(SyncContent::Keys(libsignal_service::content::sync_message::Keys {
+                                                             account_entropy_pool,
+@@ -847,7 +916,7 @@ impl<S: Store> Manager<S, Registered> {
+                                                     if let Err(error) = result {
+                                                         warn!(%error, "Error sending keys to other devices");
+                                                     }
+-                                                });
++                                                }).await;
+                                             }
+                                             RequestType::Blocked => {
+                                                 let blocked = match state
+@@ -864,7 +933,7 @@ impl<S: Store> Manager<S, Registered> {
+                                                 };
+                                                 let mut message_sender =
+                                                     state.message_sender.clone();
+-                                                tokio::task::spawn_local(async move {
++                                                Box::pin(async move {
+                                                     let result = message_sender
+                                                         .send_sync_message(SyncMessage {
+                                                             content: Some(SyncContent::Blocked(
+@@ -879,7 +948,7 @@ impl<S: Store> Manager<S, Registered> {
+                                                     if let Err(error) = result {
+                                                         warn!(%error, "Error sending blocked contacts to other devices");
+                                                     }
+-                                                });
++                                                }).await;
+                                             }
+                                             t => {
+                                                 info!(type = ?t, "Got sync request of currently unhandled type")
+@@ -1117,28 +1186,7 @@ impl<S: Store> Manager<S, Registered> {
+                                         }
+                                     }
+
+-                                    if let Some(data_message) = data_message_mut(&mut content.body)
+-                                    {
+-                                        if let Some(pointer) = data_message
+-                                            .attachments
+-                                            .iter()
+-                                            .find(|a| a.content_type() == LONG_TEXT_CONTENT_TYPE)
+-                                        {
+-                                            match state.manager.get_attachment(pointer).await {
+-                                                Ok(bytes) => {
+-                                                    debug!("downloaded long-text attachment");
+-                                                    data_message.body = Some(
+-                                                        String::from_utf8_lossy(&bytes)
+-                                                            .into_owned(),
+-                                                    );
+-                                                }
+-                                                Err(error) => {
+-                                                    warn!(%error, "failed to download long-text attachment, keeping truncated body")
+-                                                }
+-                                            }
+-                                        }
+-                                    }
+-
++                                    // Attachments are downloaded only on explicit user request.
+                                     if let Some(timestamp) = delivery_receipt_timestamp(&content) {
+                                         state.queue_delivery_receipt(
+                                             content.metadata.sender,
+@@ -1161,6 +1209,7 @@ impl<S: Store> Manager<S, Registered> {
+                                         };
+                                     if let Err(error) = saved {
+                                         error!(%error, "error saving message to store");
++                                        return None;
+                                     }
+
+                                     ack.ack();
+@@ -1185,7 +1234,8 @@ impl<S: Store> Manager<S, Registered> {
+                             debug!("got empty queue");
+                             state.queue_empty = true;
+                             state.flush_delivery_receipts();
+-                            if matches!(state.manager.account_entropy_pool().await, Ok(None)) {
++                            if state.manager.registration_type() == RegistrationType::Secondary
++                                && matches!(state.manager.account_entropy_pool().await, Ok(None)) {
+                                 debug!("device does not have the needed keys; requesting from primary device");
+
+                                 let mut message_sender = state.message_sender.clone();
+@@ -1280,6 +1330,16 @@ impl<S: Store> Manager<S, Registered> {
+         recipient: impl Into<ServiceId>,
+         message: impl Into<ContentBody>,
+         timestamp: u64,
++    ) -> Result<Content, Error<S::Error>> {
++        self.send_tracked(recipient, message, timestamp, None).await
++    }
++
++    pub async fn send_tracked(
++        &mut self,
++        recipient: impl Into<ServiceId>,
++        message: impl Into<ContentBody>,
++        timestamp: u64,
++        stage: Option<Arc<dyn Fn(u8) + Send + Sync>>,
+     ) -> Result<Content, Error<S::Error>> {
+         let mut sender = self.new_message_sender().await?;
+         let recipient = recipient.into();
+@@ -1293,7 +1353,7 @@ impl<S: Store> Manager<S, Registered> {
+         let mut content_body: ContentBody = message.into();
+
+         self.restore_thread_timer(&thread, &mut content_body).await;
+-        self.fetch_link_previews(&mut content_body).await;
++        // No external URL fetching on KYF33.
+
+         let sender_certificate = self.sender_certificate().await?;
+         let unidentified_access = self
+@@ -1313,6 +1373,11 @@ impl<S: Store> Manager<S, Registered> {
+             .await?;
+         ensure_data_message_timestamp(&mut content_body, timestamp);
+
++        if let Some(notify) = stage.as_ref() {
++            notify(1);
++            let accepted = notify.clone();
++            sender.on_recipient_accepted = Some(Arc::new(move || accepted(2)));
++        }
+         sender
+             .send_message(
+                 &recipient,
+@@ -1324,6 +1389,7 @@ impl<S: Store> Manager<S, Registered> {
+             )
+             .await?;
+
++        if let Some(notify) = stage { notify(3); }
+         // save the message
+         if let (Some(body), Some(data_message)) = (full_body, data_message_mut(&mut content_body)) {
+             data_message.body = Some(body);
+@@ -1474,7 +1540,7 @@ impl<S: Store> Manager<S, Registered> {
+         let thread = Thread::Group(master_key_bytes);
+
+         self.restore_thread_timer(&thread, &mut content_body).await;
+-        self.fetch_link_previews(&mut content_body).await;
++        // No external URL fetching on KYF33.
+         ensure_data_message_timestamp(&mut content_body, timestamp);
+
+         let mut sender = self.new_message_sender().await?;
+@@ -1665,18 +1731,20 @@ impl<S: Store> Manager<S, Registered> {
+             .as_ref()
+             .ok_or_else(|| Error::UnexpectedAttachmentChecksum)?;
+
++        // Bound both the advertised size and the actual streamed, padded ciphertext.
++        const MAX_WIRE: usize = 9 * 1024 * 1024;
++        let len = attachment_pointer.size() as usize;
++        if len == 0 || len > 8 * 1024 * 1024 || expected_digest.len() != 32 {
++            return Err(Error::UnexpectedAttachmentChecksum);
++        }
+         let mut service = self.identified_push_service();
+-        let mut attachment_stream = service.get_attachment(attachment_pointer).await?;
+-
+-        let plaintext_len = attachment_pointer.size.and_then(|len| len.try_into().ok());
+-
+-        // We need the whole file for the crypto to check out
+-        let mut ciphertext = Vec::with_capacity(plaintext_len.unwrap_or(0));
+-        let size_bytes = attachment_stream
+-            .stream
+-            .read_to_end(&mut ciphertext)
+-            .await?;
+-        trace!(size_bytes, "downloaded encrypted attachment");
++        let attachment_stream = service.get_attachment(attachment_pointer).await?;
++        let mut ciphertext = Vec::with_capacity((len + len / 16 + 1024).min(MAX_WIRE + 1));
++        attachment_stream.stream.take((MAX_WIRE + 1) as u64)
++            .read_to_end(&mut ciphertext).await?;
++        if !(64..=MAX_WIRE).contains(&ciphertext.len()) || ciphertext.len() % 16 != 0 {
++            return Err(Error::UnexpectedAttachmentChecksum);
++        }
+
+         let digest = sha2::Sha256::digest(&ciphertext);
+         if &digest[..] != expected_digest {
+@@ -1698,13 +1766,10 @@ impl<S: Store> Manager<S, Registered> {
+             decrypt_in_place(key, &mut ciphertext)?;
+         };
+
+-        if let Some(len) = plaintext_len {
+-            if len < ciphertext.len() {
+-                // remove padding
+-                ciphertext.truncate(len);
+-            }
++        if ciphertext.len() < len {
++            return Err(Error::UnexpectedAttachmentChecksum);
+         }
+-
++        ciphertext.truncate(len);
+         Ok(ciphertext)
+     }
+
+@@ -2633,6 +2698,50 @@ async fn save_message<S: Store>(
+     let received = override_thread.is_none();
+     let thread = override_thread.unwrap_or(Thread::try_from(&message)?);
+
++    if received {
++        let ContentBody::DataMessage(data) = &message.body else { return Ok(()) };
++        let Thread::Contact(peer) = &thread else { return Ok(()) };
++        if data.group_v2.is_some() || message.metadata.was_plaintext ||
++            !matches!(peer, ServiceId::Aci(_)) || *peer != message.metadata.sender {
++            return Ok(());
++        }
++        let Some(reg) = store.load_registration_data().await? else { return Ok(()) };
++        if *peer == ServiceId::Aci(reg.service_ids.aci()) ||
++            (message.metadata.destination != ServiceId::Aci(reg.service_ids.aci()) &&
++             message.metadata.destination != ServiceId::Pni(reg.service_ids.pni())) {
++            return Ok(());
++        }
++        if store.is_blocked(&thread).await? { return Ok(()); }
++        let contact = match store.contact_by_id(peer).await? {
++            Some(contact) => contact,
++            None if reg.device_name.is_none() && Registered::supported_message(data) => {
++                // A fresh primary has no synced address book. Keep first requests unnamed.
++                let contact = Contact {
++                    uuid: peer.raw_uuid(),
++                    phone_number: None,
++                    name: String::new(),
++                    profile_key: Vec::new(),
++                    expire_timer: 0,
++                    expire_timer_version: data.expire_timer_version.unwrap_or(1),
++                    inbox_position: 0,
++                    avatar: None,
++                    verified: Verified::default(),
++                };
++                store.save_contact(&contact).await?;
++                contact
++            }
++            None => return Ok(()),
++        };
++        if data.expire_timer.unwrap_or_default() != 0 || data.flags.unwrap_or_default() & 2 != 0 {
++            store.update_expire_timer(&thread, data.expire_timer.unwrap_or_default(),
++                data.expire_timer_version.unwrap_or(1)).await?;
++            return Ok(());
++        }
++        if contact.expire_timer != 0 || !Registered::supported_message(data) {
++            return Ok(());
++        }
++    }
++
+     // only save DataMessage and SynchronizeMessage (sent)
+     let message = match message.body {
+         ContentBody::DecryptionErrorMessage(e) => {

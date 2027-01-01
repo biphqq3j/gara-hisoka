@@ -1,0 +1,45 @@
+SPDX-License-Identifier: AGPL-3.0-only
+presage-store-sqlite modified for Hisoka, 2026-12-29. See NOTICE and LICENSE.
+
+--- a/presage-store-sqlite/src/lib.rs
++++ b/presage-store-sqlite/src/lib.rs
+@@ -377,3 +377,39 @@
+         Ok(())
+     }
+ }
++
++// Local account data only. The directory must include send-only and older threads.
++impl SqliteStore {
++    pub async fn hisoka_dialogs(&self, me: &str, pni: &str)
++        -> Result<Vec<(String, Option<String>, i64)>, SqliteStoreError>
++    {
++        Ok(sqlx::query_as(
++            "SELECT CASE WHEN sender_service_id=?1 THEN destination_service_id
++                         ELSE sender_service_id END AS peer, pni_verified, max(ts)
++             FROM thread_messages m JOIN threads t ON t.id=m.thread_id
++             WHERE t.recipient_id IS NOT NULL AND t.group_master_key IS NULL
++               AND was_plaintext=0
++               AND ((sender_service_id=?1 AND sender_device_id=1)
++                 OR (destination_service_id IN (?1,?2) AND sender_service_id NOT IN (?1,?2)))
++             GROUP BY peer, pni_verified ORDER BY max(ts) DESC")
++            .bind(me).bind(pni).fetch_all(&self.db).await?)
++    }
++
++    pub async fn hisoka_seal(&self, address: &str) -> Result<Option<Vec<u8>>, SqliteStoreError> {
++        Ok(sqlx::query_scalar("SELECT value FROM kv WHERE key=?")
++            .bind(format!("hisoka.seal.{address}")).fetch_optional(&self.db).await?)
++    }
++
++    pub async fn set_hisoka_seal(&self, address: &str, value: Option<&[u8]>)
++        -> Result<(), SqliteStoreError>
++    {
++        let key = format!("hisoka.seal.{address}");
++        if let Some(bytes) = value {
++            sqlx::query("INSERT OR REPLACE INTO kv(key,value) VALUES (?,?)")
++                .bind(key).bind(bytes).execute(&self.db).await?;
++        } else {
++            sqlx::query("DELETE FROM kv WHERE key=?").bind(key).execute(&self.db).await?;
++        }
++        Ok(())
++    }
++}

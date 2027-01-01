@@ -1,0 +1,5 @@
+plugins { id 'base' }
+tasks.named('assemble') { dependsOn 'assemblePrimary' }
+tasks.register('assemblePrimary', Exec) {
+    commandLine 'bash', '../scripts/client.sh', 'primary'
+}
