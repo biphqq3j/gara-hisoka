@@ -1,0 +1,51 @@
+ひそか / Hisoka — 非公式の独立プロジェクト
+https://github.com/biphqq3j/gara-hisoka
+
+Copyright (c) 2026–2027 biphqq3j and contributors, where copyright subsists.
+SPDX-License-Identifier: AGPL-3.0-only
+GNU Affero General Public License version 3 only. See LICENSE.
+This program comes with NO WARRANTY to the extent permitted by law.
+You may copy, modify and redistribute it under that license.
+
+本アプリは Signal® メッセージングサービス用の独立した非公式クライアントです。
+Signal Technology Foundation および Signal Messenger, LLC の開発・認証・公認・
+推奨を受けていません。利用規約と法令への適合は利用者の責任で確認してください。
+コードのライセンスからサービスへの接続許可や商標の使用許諾は得られません。
+
+This project uses code from Signal, including libsignal v0.108.2
+(956e1cab1d68291c92f2fcca3c29ec6c3b367e28).
+Copyright 2020-2026 Signal Messenger, LLC
+https://github.com/signalapp/libsignal
+GNU AGPL v3 only. No changes to libsignal itself are included here.
+
+Presage and presage-store-sqlite — Gabriel Féron and contributors.
+https://github.com/whisperfish/presage
+Base ce0802f902dfab4ab44111edef0e6a1b25cd0331, AGPL-3.0-only.
+Modified for this project on 2026-12-28 and 2026-12-29.
+client/presage.patch and client/history.patch include upstream source excerpts.
+Changes include registration, message filtering, local history, profiles and
+receipts, attachment handling, directory storage and safety-number markers.
+
+libsignal-service-rs
+https://github.com/whisperfish/libsignal-service-rs
+Base e4b545d588102fb21782c88cfef8e2e9f29d45d4, AGPL-3.0-only.
+Copyright 2015-2019 Open Whisper Systems
+Copyright 2020-2023 Signal Messenger, LLC
+Copyright 2019-2021 Michael F Bryan
+Copyright 2019-2025 Ruben De Smet
+Copyright 2019-2025 Gabriel Féron
+Copyright 2019-2025 Whisperfish contributors
+Modified for this project on 2026-12-28. client/service.patch includes
+upstream source excerpts. Changes include profile data, attachment transfer
+and error handling. The upstream authors do not endorse these changes.
+
+The above patches, the integration and the app as a whole are distributed
+under the GNU AGPL v3 only. Separate upstream components retain their own
+license terms and notices. No binary dependencies or APKs are distributed
+in this source repository. See THIRD_PARTY.md and LICENSES/.
+
+Signal, the Signal logo, and all related names, designs, and slogans are registered trademarks of Signal Technology Foundation.
+https://signal.org/brand/trademarks/
+Android is a trademark of Google LLC. TORQUE is a trademark or registered
+trademark of Kyocera Corporation. Names identify compatibility and origin.
+No affiliation with or endorsement by these organizations is implied.
